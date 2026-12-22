@@ -11,7 +11,9 @@ program, written in [Blood](https://github.com/anomalyco/blood).
 | `hemo reap` | Lists leftover processes; `hemo reap PID...` stops the ones named | Hunting in Task Manager |
 | `hemo run CMD` | Runs a command whose children end with it | Running it bare |
 
-Run `hemo help` for every option. This is early software, tested on one Windows 11 PC.
+Download `hemo.exe` from [Releases](https://github.com/G9Pedro/hemo/releases) and put it in a folder on your `PATH`.
+It isn't signed, so Windows may warn before running it. Run `hemo help` for every option. This is early software,
+tested on one Windows 11 PC.
 
 ## edit
 
