@@ -1,0 +1,258 @@
+/// A small Chrome DevTools Protocol client: one browser, one page at a time.
+namespace cdp
+
+pub bundle Wire = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process
+}
+
+/// What one page did while it was open.
+pub struct Page {
+    pub session: str
+    pub target: str
+    pub problems: Vec<str>
+    pub requests: u64
+    pub bytes: u64
+    pub crashed: bool
+    /// Response header bytes by request, taken off its total to leave the body.
+    priv headers: Map<str, u64>
+    /// Requests for `data:` addresses never reach the network, so they are not counted.
+    priv inline: Set<str>
+}
+
+pub fn Page.new() -> Page {
+    Page { session: "", target: "", problems: [], requests: 0, bytes: 0, crashed: false, headers: Map.new(), inline: Set.new() }
+}
+
+pub struct Browser {
+    priv conn: http.WsConn
+    priv child: std.sys.IoChild
+    priv next_id: u64
+}
+
+priv fn fault(e: http.WsConnError) -> hemo.Error {
+    let text = ""
+    e.show(mut text)
+    hemo.Error { message: "lost the browser: $text" }
+}
+
+pub fn bad_json(at: u64, expected: str) -> hemo.Error {
+    hemo.Error { message: "unexpected JSON at byte $at: wanted $expected" }
+}
+
+/// Starts `program` with a private debugging port and connects to it.
+pub fn Browser.launch(program: str, profile: str, flags: Vec<str>) -> Browser needs { Wire } fails { hemo.Error } {
+    let port_file = "$profile/DevToolsActivePort"
+    std.sys.Fs.make_dir_all(profile) catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    // Empties a port left by an earlier run, so that only this browser's address is ever read.
+    std.sys.write_text(port_file, "") catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    let args = flags.clone()
+    args.push("--remote-debugging-port=0")
+    args.push("--user-data-dir=$profile")
+    args.push("about:blank")
+    let cmd = std.sys.Command { program: program.clone(), args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail hemo.Error { message: "couldn't start the browser: ${hemo.io_text(e)}" } }
+    errdefer child.abort()
+    let address = ""
+    for _ in 0..600 {
+        let text = std.sys.Fs.read_text(port_file) catch { _ => "" }
+        let lines = text.lines()
+        if lines.len() >= 2 && lines[1].starts_with("/devtools/") {
+            address = "ws://127.0.0.1:${lines[0]}${lines[1]}"
+            break
+        }
+        let ended = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if ended is .Some(_) { fail hemo.Error { message: "the browser closed at once; is another one using $profile?" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if address.is_empty() { fail hemo.Error { message: "the browser didn't open its debugging port within 30 s" } }
+    let config = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        // A full-page PNG arrives as one base64 message.
+        client: http.WsClientConfig { max_frame_bytes: 268_435_456, max_message_bytes: 268_435_456 }
+    }
+    let conn = http.WsConn.connect(address, [], .None, config) catch { e => fail fault(e) }
+    Browser { conn, child, next_id: 1 }
+}
+
+pub fn Browser.close(move b: Browser) needs { Wire } {
+    let Browser { conn, child, next_id } = move b
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5_000)
+    conn.send_text("{\"id\":$next_id,\"method\":\"Browser.close\"}", deadline) catch { http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {} }
+    // Chrome saves its profile while closing; ending it early loses the shader cache.
+    let ended = child.wait_within(10_000_000_000) catch { std.sys.IoError { .. } => .None }
+    conn.abort()
+    if ended is .Some(_) { let _ = child.close_exit() catch { std.sys.IoError { .. } => .Unknown } } else { child.abort() }
+}
+
+/// Sends one command and answers its raw `result`, noting page events that arrive first.
+pub fn Browser.call(mut b: Browser, mut page: Page, method: str, params: str, ms: u64) -> str needs { Wire } fails { hemo.Error } {
+    let id = b.next_id
+    b.next_id += 1
+    let deadline = http.read_deadline(std.sys.Clock.now(), ms)
+    let session = if page.session.is_empty() { "" } else { ",\"sessionId\":\"${page.session}\"" }
+    b.conn.send_text("{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}", deadline) catch { e => fail fault(e) }
+    loop () {
+        let event = b.conn.next_event(deadline) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => fail hemo.Error { message: "$method took longer than $ms ms" }
+            e => fail fault(e)
+        }
+        match event {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(text))) => {
+                let answer = receive(text, id, mut page) catch { std.json.Bad { at, expected, .. } => fail bad_json(at, expected) }
+                match answer {
+                    .Some(Answer.Result(raw)) => return raw
+                    .Some(Answer.Refused(why)) => fail hemo.Error { message: "$method: $why" }
+                    // A crashed page never answers, so waiting for the deadline would only hide the cause.
+                    .None => if page.crashed { fail hemo.Error { message: "the page crashed during $method" } }
+                }
+            }
+            .Some(http.WsEvent.Closed(_)) | .None => fail hemo.Error { message: "the browser closed during $method" }
+            _ => {}
+        }
+        continue()
+    }
+}
+
+pub enum Answer { Result(str), Refused(str) }
+
+/// Handles one message: the answer to command `id`, or an event recorded on `page`.
+pub fn receive(text: str, id: u64, mut page: Page) -> Option<Answer> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    if root.opt_u64("id")? is .Some(got) {
+        if got != id { return .None }
+        if root.get_field("error")? is .Some(e) { return .Some(.Refused(e.str_or("message", "refused")?)) }
+        return .Some(.Result(std.bytes.to_str(root.field("result")?.raw()?) ?? "{}"))
+    }
+    if root.str_or("sessionId", "")? != page.session { return .None }
+    let params = root.field("params")?
+    match root.field("method")?.as_str()? {
+        "Runtime.consoleAPICalled" => {
+            if params.field("type")?.as_str()? == "error" { page.problems.push(clip(console_text(params.field("args")?)?)) }
+        }
+        "Log.entryAdded" => {
+            let entry = params.field("entry")?
+            if entry.str_or("level", "")? == "error" { page.problems.push(clip(entry.str_or("text", "")?)) }
+        }
+        "Runtime.exceptionThrown" => {
+            let details = params.field("exceptionDetails")?
+            let whole = match details.get_field("exception")? {
+                .Some(x) => x.str_or("description", x.str_or("value", "")?)?
+                .None => details.str_or("text", "")?
+            }
+            page.problems.push(error_message(whole))
+        }
+        "Inspector.targetCrashed" => { page.crashed = true }
+        "Network.requestWillBeSent" => {
+            let key = params.field("requestId")?.as_str()?
+            if params.field("request")?.field("url")?.as_str()?.starts_with("data:") {
+                let _ = page.inline.insert(key)
+            } else if params.get_field("redirectResponse")? is .Some(_) {
+                page.requests += 1
+            }
+        }
+        "Network.responseReceived" => {
+            page.headers.insert(params.field("requestId")?.as_str()?, count(params.field("response")?)?)
+        }
+        "Network.loadingFinished" => {
+            let key = params.field("requestId")?.as_str()?
+            if !page.inline.contains(key) {
+                page.requests += 1
+                let total = count(params)?
+                page.bytes += total - std.num.min(total, page.headers.lookup(key) ?? 0)
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn count(c: std.json.Cursor) -> u64 fails { std.json.Bad } { std.num.max(c.f64_or("encodedDataLength", 0.0)?, 0.0).to_u64() }
+
+priv fn clip(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), 300))].clone() }
+
+priv fn console_text(args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let rest = args
+    while rest.next_elem()? is .Some(arg) {
+        if !out.is_empty() { out.push(" ") }
+        match arg.get_field("value")? {
+            .Some(v) => if v.kind()? is .Str { out.push(v.as_str()?) } else { out.push(std.bytes.to_str(v.raw()?) ?? "") }
+            .None => out.push(arg.str_or("description", arg.str_or("type", "")?)?)
+        }
+    }
+    out
+}
+
+/// `"TypeError: x is null\n    at f"` reads `"x is null"`, as `error.message` does.
+pub fn error_message(description: str) -> str {
+    let end = description.find("\n    at ") catch { std.NotFound {} => description.len() }
+    let first = description[0..end]
+    let colon = first.find(": ") catch { std.NotFound {} => return first.clone() }
+    if first[0..colon].contains(" ") { first.clone() } else { first[colon + 2..first.len()].clone() }
+}
+
+/// Runs `expression` in the page, waiting for a promise, and answers its value as raw JSON.
+pub fn Browser.evaluate(mut b: Browser, mut page: Page, expression: str, ms: u64) -> str needs { Wire } fails { hemo.Error } {
+    let params = std.bytes.Bytes.new()
+    params.push_str("{\"awaitPromise\":true,\"returnByValue\":true,\"expression\":")
+    std.json.push_str(mut params, expression)
+    params.push_str("}")
+    let raw = b.call(mut page, "Runtime.evaluate", params.to_str() ?? "{}", ms)?
+    try {
+        let result = std.json.Cursor.new(raw)
+        if result.get_field("exceptionDetails")? is .Some(d) {
+            fail hemo.Error { message: "the page threw: ${std.bytes.to_str(d.raw()?) ?? ""}" }
+        }
+        match result.field("result")?.get_field("value")? {
+            .Some(v) => std.bytes.to_str(v.raw()?) ?? "null"
+            .None => "null"
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(at, expected)
+        _ => ?
+    }
+}
+
+/// Opens an empty page ready to be measured.
+pub fn Browser.open(mut b: Browser, width: u64, height: u64) -> Page needs { Wire } fails { hemo.Error } {
+    let page = Page.new()
+    let made = b.call(mut page, "Target.createTarget", "{\"url\":\"about:blank\"}", 30_000)?
+    page.target = text_field(made, "targetId")?
+    let attached = b.call(mut page, "Target.attachToTarget", "{\"targetId\":\"${page.target}\",\"flatten\":true}", 30_000)?
+    page.session = text_field(attached, "sessionId")?
+    for domain in ["Page", "Runtime", "Network", "Log"] { let _ = b.call(mut page, "$domain.enable", "{}", 30_000)? }
+    let _ = b.call(mut page, "Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}", 30_000)?
+    let _ = b.call(mut page, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"},{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}", 30_000)?
+    let _ = b.call(mut page, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}", 30_000)?
+    page
+}
+
+/// Loads `url` and waits for its `load` event.
+pub fn Browser.navigate(mut b: Browser, mut page: Page, url: str, ms: u64) needs { Wire } fails { hemo.Error } {
+    let params = std.bytes.Bytes.new()
+    params.push_str("{\"url\":")
+    std.json.push_str(mut params, url)
+    params.push_str("}")
+    let answer = b.call(mut page, "Page.navigate", params.to_str() ?? "{}", ms)?
+    let why = try { std.json.Cursor.new(answer).str_or("errorText", "")? } catch { std.json.Bad { at, expected, .. } => fail bad_json(at, expected) }
+    if !why.is_empty() { fail hemo.Error { message: "couldn't open $url: $why" } }
+    let _ = b.evaluate(mut page, "new Promise((done) => document.readyState === 'complete' ? done(1) : addEventListener('load', () => done(1)))", ms)?
+}
+
+pub fn Browser.shut(mut b: Browser, move page: Page) needs { Wire } fails { hemo.Error } {
+    let target = page.target.clone()
+    let outer = Page.new()
+    let _ = b.call(mut outer, "Target.closeTarget", "{\"targetId\":\"$target\"}", 30_000)?
+}
+
+pub fn Browser.screenshot(mut b: Browser, mut page: Page, ms: u64) -> Vec<u8> needs { Wire } fails { hemo.Error } {
+    let raw = b.call(mut page, "Page.captureScreenshot", "{\"format\":\"png\"}", ms)?
+    let data = text_field(raw, "data")?
+    std.enc.base64_decode_vec(data, .Standard) catch { _ => fail hemo.Error { message: "the browser sent a broken picture" } }
+}
+
+pub fn text_field(raw: str, name: str) -> str fails { hemo.Error } {
+    try { std.json.Cursor.new(raw).field(name)?.as_str()? } catch { std.json.Bad { at, expected, .. } => fail bad_json(at, expected) }
+}

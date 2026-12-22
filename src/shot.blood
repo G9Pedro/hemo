@@ -1,0 +1,227 @@
+/// `hemo shot`: opens each scene in a captures.json, waits until it is ready, and saves a picture.
+namespace shot
+
+pub struct Options {
+    pub url: str
+    pub shots: str
+    pub out: str
+    pub only: Vec<str>
+    pub profile: str
+    pub browser: str
+    pub timeout_ms: u64
+    pub gpu: bool
+    pub chrome_flags: Vec<str>
+}
+
+pub fn Options.from_flags(f: hemo.Flags) -> Options needs { std.sys.Env, std.sys.Fs } fails { hemo.Error } {
+    let only = f.text("only", "")
+    let render = f.text("render", "gpu")
+    if render != "gpu" && render != "cpu" { fail hemo.Error { message: "--render is gpu or cpu" } }
+    let browser = f.text("browser", std.sys.Env.var("CHROMIUM_PATH") ?? "")
+    if browser.is_empty() { browser = find_browser() }
+    if browser.is_empty() { fail hemo.Error { message: "no browser found; name one with --browser or CHROMIUM_PATH" } }
+    Options {
+        url: f.text("url", "http://127.0.0.1:4330")
+        shots: f.text("shots", "scripts/captures.json")
+        out: f.text("out", ".data/captures")
+        only: if only.is_empty() { [] } else { only.split(",") }
+        profile: f.text("profile", ".data/capture-profile")
+        browser
+        timeout_ms: f.number("timeout", 120)? * 1000
+        gpu: render == "gpu"
+        chrome_flags: if f.text("chrome-flags", "").is_empty() { [] } else { f.text("chrome-flags", "").split(" ") }
+    }
+}
+
+/// Playwright's newest Chromium, else an installed Chrome, else `""`.
+priv fn find_browser() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = "${std.sys.Env.var("LOCALAPPDATA") ?? ""}/ms-playwright"
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    let build = newest_build(names)
+    let found = "$root/chromium-$build/chrome-win64/chrome.exe"
+    if build > 0 && (std.sys.Fs.exists(found) ?? false) { return found }
+    let chrome = "${std.sys.Env.var("ProgramFiles") ?? ""}/Google/Chrome/Application/chrome.exe"
+    if std.sys.Fs.exists(chrome) ?? false { chrome } else { "" }
+}
+
+/// The highest `N` among folders named `chromium-N`, or 0.
+pub fn newest_build(names: Vec<str>) -> u64 {
+    let best: u64 = 0
+    for n in names {
+        if n.starts_with("chromium-") { best = std.num.max(best, hemo.number(n[9..n.len()]) catch { hemo.Error { .. } => 0 }) }
+    }
+    best
+}
+
+@derive(std.Eq, std.Show)
+pub struct Shot {
+    pub name: str
+    pub query: str
+    pub width: u64
+    pub height: u64
+    pub press: Vec<str>
+}
+
+priv fn is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    !text.is_empty()
+}
+
+/// Reads a captures list, refusing unknown fields so that a typo can't pass unnoticed.
+pub fn parse(text: str) -> Vec<Shot> fails { hemo.Error } {
+    let out: Vec<Shot> = []
+    try {
+        let list = std.json.Cursor.new(text)
+        while list.next_elem()? is .Some(item) {
+            let s = Shot { name: "", query: "", width: 1440, height: 900, press: [] }
+            let has_query = false
+            let fields = item
+            while fields.next_field()? is .Some(field) {
+                match std.bytes.to_str(field.key_raw) ?? "" {
+                    "name" => { s.name = field.value.as_str()? }
+                    "query" => { s.query = field.value.as_str()?; has_query = true }
+                    "size" => {
+                        s.width = field.value.index(0)?.as_u64()?
+                        s.height = field.value.index(1)?.as_u64()?
+                    }
+                    "press" => {
+                        let labels = field.value
+                        while labels.next_elem()? is .Some(label) { s.press.push(label.as_str()?) }
+                    }
+                    other => fail hemo.Error { message: "unknown field `$other` in shot ${out.len()}" }
+                }
+            }
+            if !is_name(s.name) { fail hemo.Error { message: "shot ${out.len()} needs a name made of letters, digits, _ and -" } }
+            if !has_query || s.width == 0 || s.height == 0 { fail hemo.Error { message: "shot ${s.name} needs a query and a size above zero" } }
+            out.push(s)
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail cdp.bad_json(at, expected)
+        _ => ?
+    }
+    if out.is_empty() { fail hemo.Error { message: "the captures list is empty" } }
+    out
+}
+
+const COMMON_FLAGS: [str; 24] = [
+    "--headless=new", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", "--no-service-autorun",
+    "--disable-extensions", "--disable-component-extensions-with-background-pages", "--disable-default-apps", "--disable-sync",
+    "--disable-background-networking", "--disable-component-update", "--disable-client-side-phishing-detection", "--disable-breakpad",
+    "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+    "--disable-field-trial-config", "--disable-search-engine-choice-screen", "--metrics-recording-only", "--password-store=basic",
+    "--force-color-profile=srgb", "--disable-features=Translate,MediaRouter,OptimizationHints,PaintHolding,DestroyProfileOnBrowserClose",
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+]
+
+pub fn flags(gpu: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in COMMON_FLAGS { out.push(f.clone()) }
+    let render: [str; 3] = if gpu {
+        ["--use-angle=d3d11", "--enable-gpu", "--ignore-gpu-blocklist"]
+    } else {
+        ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-gpu-sandbox"]
+    }
+    for f in render { out.push(f.clone()) }
+    out
+}
+
+/// Answers `true` once `condition` holds in the page, or `false` after `ms`.
+priv fn until(condition: str, ms: u64) -> str {
+    "new Promise((done) => { const end = performance.now() + $ms; const look = () => { if ($condition) done(true); else if (performance.now() > end) done(false); else setTimeout(look, 50); }; look(); })"
+}
+
+const PHASE: str = "['ready', 'failed'].includes(document.querySelector('.twin')?.dataset.phase)"
+const STATS: str = "document.querySelector('.twin')?.dataset.stats"
+const STATE: str = "(({ phase, stats }) => ({ phase: phase ?? null, stats: JSON.parse(stats ?? 'null') }))(document.querySelector('.twin')?.dataset ?? {})"
+
+pub struct Entry {
+    pub name: str
+    pub ready_ms: u64
+    pub requests: u64
+    pub bytes: u64
+    /// Raw JSON.
+    pub phase: str
+    pub stats: str
+    pub problems: Vec<str>
+}
+
+priv fn capture(mut browser: cdp.Browser, o: Options, s: Shot) -> Entry needs { cdp.Wire } fails { hemo.Error } {
+    let page = browser.open(s.width, s.height)?
+    let started = std.sys.Clock.now()
+    let limit = o.timeout_ms
+    browser.navigate(mut page, "${o.url}/?${s.query}&still=1", limit)?
+    let ready = browser.evaluate(mut page, until(PHASE, limit), limit + 10_000)?
+    let ready_ms = (std.sys.Clock.now() - started + 500_000) / 1_000_000
+    if ready != "true" { page.problems.push("The scene wasn't ready after ${limit / 1000} s.") }
+    for label in s.press {
+        let quoted = std.bytes.Bytes.new()
+        std.json.push_str(mut quoted, label)
+        let text = quoted.to_str() ?? "\"\""
+        let found = browser.evaluate(mut page, "(() => { const b = [...document.querySelectorAll('button')].find((n) => n.textContent.trim().startsWith($text) || n.getAttribute('aria-label') === $text); b?.click(); return b !== undefined; })()", 30_000)?
+        if found != "true" { page.problems.push("No button is called \"$label\".") }
+        let _ = browser.evaluate(mut page, "new Promise((done) => setTimeout(done, 500))", 30_000)?
+    }
+    let _ = browser.evaluate(mut page, until(STATS, 5_000), 30_000)?
+    let _ = browser.evaluate(mut page, "new Promise((done) => setTimeout(done, 900))", 30_000)?
+    let picture = browser.screenshot(mut page, limit)?
+    std.sys.Fs.write("${o.out}/${s.name}.png", picture) catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    let state = browser.evaluate(mut page, STATE, 30_000)?
+    let (phase, stats): (str, str) = try {
+        let c = std.json.Cursor.new(state)
+        (std.bytes.to_str(c.field("phase")?.raw()?) ?? "null", std.bytes.to_str(c.field("stats")?.raw()?) ?? "null")
+    } catch { std.json.Bad { at, expected, .. } => fail cdp.bad_json(at, expected) }
+    if phase != "\"ready\"" { page.problems.push("The scene is ${phase.replace("\"", "")}.") }
+    let entry = Entry { name: s.name.clone(), ready_ms, requests: page.requests, bytes: page.bytes, phase, stats, problems: page.problems.clone() }
+    browser.shut(move page)?
+    entry
+}
+
+pub fn report_json(entries: Vec<Entry>) -> str fails { hemo.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..entries.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"name\":\"${entries[i].name}\",\"readyMs\":${entries[i].ready_ms},\"requests\":${entries[i].requests},\"bytes\":${entries[i].bytes}")
+        // A page with no phase leaves the field out, as `JSON.stringify` does.
+        if entries[i].phase != "null" { out.push_str(",\"phase\":${entries[i].phase}") }
+        out.push_str(",\"stats\":${entries[i].stats},\"problems\":[")
+        for j in 0..entries[i].problems.len() {
+            if j > 0 { out.push_str(",") }
+            std.json.push_str(mut out, entries[i].problems[j])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]")
+    std.json.format_pretty(out.to_str() ?? "[]") catch { std.json.Bad { at, expected, .. } => fail cdp.bad_json(at, expected) }
+}
+
+pub fn run(o: Options) -> u8 needs { win.Kernel, std.sys.Stdio, cdp.Wire } fails { hemo.Error } {
+    let text = std.sys.Fs.read_text(o.shots) catch { _ => fail hemo.Error { message: "couldn't read ${o.shots}" } }
+    let wanted: Vec<Shot> = []
+    for s in parse(text)? { if o.only.is_empty() || o.only.contains(s.name) { wanted.push(s.clone()) } }
+    std.sys.Fs.make_dir_all(o.out) catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    let handle = job.enter()?
+    let chrome = flags(o.gpu)
+    for f in o.chrome_flags { chrome.push(f.clone()) }
+    let browser = cdp.Browser.launch(o.browser, o.profile, chrome)?
+    let entries: Vec<Entry> = []
+    let outcome: Result<(), hemo.Error> = try {
+        for s in wanted {
+            let entry = capture(mut browser, o, s)?
+            hemo.print("${entry.name}: ${if entry.problems.is_empty() { "ok" } else { std.text.join(entry.problems, "; ") }} in ${entry.ready_ms} ms\n")?
+            entries.push(entry)
+        }
+    }
+    browser.close()
+    outcome?
+    let report = report_json(entries)?
+    std.sys.write_text("${o.out}/report.json", report) catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    std.sys.Stdio.eprintln("hemo: ${job.describe(job.usage(handle))}")
+    for e in entries { if !e.problems.is_empty() { return 1 } }
+    0
+}

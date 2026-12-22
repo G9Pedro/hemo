@@ -1,0 +1,139 @@
+/// `hemo ps`: what is using the processor and memory. `hemo reap`: leftovers, and stopping them.
+namespace ps
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    let n = text.len()
+    while n < width { out.push(" "); n += 1 }
+    out.push(text)
+    out
+}
+
+priv fn left(text: str, width: u64) -> str {
+    let out = if text.len() > width { text[0..text.floor_char_boundary(width)].clone() } else { text.clone() }
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// `n / d` with one decimal, rounded.
+pub fn tenths(n: u64, d: u64) -> str {
+    if d == 0 { return "0.0" }
+    let t = (n * 10 + d / 2) / d
+    "${t / 10}.${t % 10}"
+}
+
+pub fn hundredths(n: u64, d: u64) -> str {
+    let h = (n * 100 + d / 2) / d
+    "${h / 100}.${if h % 100 < 10 { "0" } else { "" }}${h % 100}"
+}
+
+pub fn megabytes(bytes: u64) -> str { "${(bytes + 524_288) / 1_048_576}" }
+
+priv const GIB: u64 = 1_073_741_824
+
+pub fn report(seconds: u64, top: u64) needs { win.Kernel, std.sys.Stdio, std.sys.Clock } fails { hemo.Error } {
+    let started = std.sys.Clock.now()
+    let scratch: buf<u8> = std.buf.new<u8>()
+    let first = procs.snapshot(mut scratch)?
+    let seen: Set<u64> = Set.new()
+    for p in first { let _ = seen.insert(p.pid) }
+    let fresh: Map<str, u64> = Map.new()
+    let created: u64 = 0
+    let last = first.clone()
+    // Half-second looks also catch most of the processes that come and go.
+    for _ in 0..seconds * 2 {
+        std.sys.Clock.sleep(std.time.millis(500))
+        last = procs.snapshot(mut scratch)?
+        for p in last {
+            if seen.insert(p.pid) {
+                created += 1
+                fresh.insert(p.name.clone(), (fresh.lookup(p.name) ?? 0) + 1)
+            }
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - started) / 100
+    let cores = win.Kernel.processor_count(0xffff).to_u64()
+    let groups = procs.group(first, last)
+    let busy: u64 = 0
+    for g in groups { busy += g.cpu }
+
+    let memory: [u8; 64] = [0; 64]
+    memory[0] = 64
+    let _ = win.Kernel.memory_status(mut memory)
+    let ram = win.u64_at(memory, 8)
+    let ram_free = win.u64_at(memory, 16)
+    let commit = win.u64_at(memory, 24)
+    let commit_free = win.u64_at(memory, 32)
+
+    let out = "CPU  ${tenths(busy * 100, elapsed * cores)}% of $cores threads over ${seconds} s\n"
+    out.push("RAM  ${tenths(ram - ram_free, GIB)} of ${tenths(ram, GIB)} GB used, ${tenths(ram_free, GIB)} GB free\n")
+    out.push("Reserved  ${tenths(commit - commit_free, GIB)} of ${tenths(commit, GIB)} GB\n\n")
+    let sorted = groups.clone()
+    out.push("BY PROCESSOR                 COUNT  CORES   IN RAM MB  RESERVED MB\n")
+    sorted.sort_by { a, b => b.cpu.cmp(a.cpu) }
+    rows(mut out, sorted, elapsed, top)
+    out.push("\nBY RESERVED MEMORY           COUNT  CORES   IN RAM MB  RESERVED MB\n")
+    sorted.sort_by { a, b => b.reserved.cmp(a.reserved) }
+    rows(mut out, sorted, elapsed, top)
+
+    out.push("\n$created processes started while watching")
+    let names: Vec<(str, u64)> = []
+    fresh.for_each { name, n => names.push((name.clone(), n)) }
+    names.sort_by { a, b => b.1.cmp(a.1) }
+    for i in 0..std.num.min(names.len(), 6) { out.push("${if i == 0 { ": " } else { ", " }}${names[i].0} ${names[i].1}") }
+    let left_behind = procs.leftovers(last)
+    out.push("\n${left_behind.len()} leftover processes${if left_behind.len() > 0 { "; `hemo reap` lists them" } else { "" }}\n")
+    hemo.print(out)?
+}
+
+priv fn rows(mut out: str, groups: Vec<procs.Group>, elapsed: u64, top: u64) {
+    for i in 0..std.num.min(groups.len(), top) {
+        let g = groups[i].clone()
+        out.push("${left(g.name, 28)} ${right("${g.count}", 5)}  ${right(tenths(g.cpu, elapsed), 5)}  ${right(megabytes(g.in_ram), 10)}  ${right(megabytes(g.reserved), 11)}\n")
+    }
+}
+
+pub fn list_leftovers() needs { win.Kernel, std.sys.Stdio, std.sys.Clock } fails { hemo.Error } {
+    let scratch: buf<u8> = std.buf.new<u8>()
+    let all = procs.snapshot(mut scratch)?
+    let found = procs.leftovers(all)
+    if found.is_empty() {
+        hemo.print("Nothing was left behind.\n")?
+        return
+    }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 + 11_644_473_600
+    let out = "    PID  WITH CHILDREN  RESERVED MB  AGE MIN  COMMAND\n"
+    let total: u64 = 0
+    for p in found {
+        let members = procs.tree(all, p.pid)
+        let reserved: u64 = 0
+        for m in members { reserved += m.reserved }
+        total += reserved
+        let command = win.command_line(p.pid)
+        out.push("${right("${p.pid}", 7)}  ${right("${members.len()}", 13)}  ${right(megabytes(reserved), 11)}  ${right("${(now - p.created / 10_000_000) / 60}", 7)}  ${if command.is_empty() { p.name } else { command[0..command.floor_char_boundary(std.num.min(command.len(), 110))].clone() }}\n")
+    }
+    out.push("${found.len()} leftovers reserve ${megabytes(total)} MB. Their parent has exited, but a server you\nstarted on purpose looks the same. `hemo reap PID...` stops the ones you name.\n")
+    hemo.print(out)?
+}
+
+/// Stops each named leftover and its children. A process whose parent is still running is refused.
+pub fn stop_leftovers(pids: Vec<u64>) needs { win.Kernel, std.sys.Stdio } fails { hemo.Error } {
+    let scratch: buf<u8> = std.buf.new<u8>()
+    let all = procs.snapshot(mut scratch)?
+    let found = procs.leftovers(all)
+    for pid in pids {
+        let ok = false
+        for p in found { if p.pid == pid { ok = true } }
+        if !ok { fail hemo.Error { message: "$pid is not a leftover process; nothing was stopped" } }
+    }
+    let stopped: u64 = 0
+    for pid in pids {
+        for p in procs.tree(all, pid) {
+            let process = win.Kernel.open_process(0x1, 0, p.pid.to_u32())
+            if process == 0 { continue }
+            if win.Kernel.terminate(process, 1) != 0 { stopped += 1 }
+            let _ = win.Kernel.close_handle(process)
+        }
+    }
+    hemo.print("Stopped $stopped processes.\n")?
+}

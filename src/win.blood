@@ -1,0 +1,73 @@
+/// The few Windows calls `hemo` makes. Records cross as plain bytes, read with `u32_at`/`u64_at`.
+namespace win
+
+pub shareable extern service Kernel {
+    fn system_info(class: u32, @ptr mut out: [u8], size: u32, @ptr mut used: [u32]) -> i32 = "NtQuerySystemInformation";
+    fn process_info(process: u64, class: u32, @ptr mut out: [u8], size: u32, @ptr mut used: [u32]) -> i32 = "NtQueryInformationProcess";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn memory_status(@ptr mut out: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    fn processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn current_pid() -> u32 = "GetCurrentProcessId";
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_job(job: u64, class: i32, @ptr info: [u8], size: u32) -> i32 = "SetInformationJobObject";
+    fn query_job(job: u64, class: i32, @ptr mut out: [u8], size: u32, used: u64) -> i32 = "QueryInformationJobObject";
+    fn assign_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    fn in_job(process: u64, job: u64, @ptr mut answer: [i32]) -> i32 = "IsProcessInJob";
+    /// With `n = 0` this copies nothing and returns the address of `buffer`.
+    fn address(@ptr mut buffer: [u8], from: u64, n: u64) -> u64 = "memmove";
+}
+
+pub fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32) }
+
+/// Reads UTF-16LE text; an unpaired surrogate or other bad unit becomes `?`.
+pub fn utf16_at(b: [u8], at: u64, bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = bytes / 2
+    while i < n {
+        let u = b[at + i * 2].to_u32() | (b[at + i * 2 + 1].to_u32() << 8)
+        i += 1
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+        } else if u < 0x800 {
+            out.push_byte((0xc0 | (u >> 6)).to_u8())
+            out.push_byte((0x80 | (u & 63)).to_u8())
+        } else if u >= 0xd800 && u < 0xe000 {
+            let low: u32 = if i < n { b[at + i * 2].to_u32() | (b[at + i * 2 + 1].to_u32() << 8) } else { 0 }
+            if u < 0xdc00 && low >= 0xdc00 && low < 0xe000 {
+                i += 1
+                let c = 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00)
+                out.push_byte((0xf0 | (c >> 18)).to_u8())
+                out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+                out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+                out.push_byte((0x80 | (c & 63)).to_u8())
+            } else {
+                out.push_byte('?')
+            }
+        } else {
+            out.push_byte((0xe0 | (u >> 12)).to_u8())
+            out.push_byte((0x80 | ((u >> 6) & 63)).to_u8())
+            out.push_byte((0x80 | (u & 63)).to_u8())
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+/// The command line of `pid`, or `""` when Windows won't show it.
+pub fn command_line(pid: u64) -> str needs { Kernel } {
+    let process = Kernel.open_process(0x1000, 0, pid.to_u32())
+    if process == 0 { return "" }
+    defer { let _ = Kernel.close_handle(process) }
+    let buffer = std.buf.filled<u8>(66_000, 0)
+    let used: [u32; 1] = [0]
+    if Kernel.process_info(process, 60, mut buffer.slice_mut(0, 66_000), 66_000, mut used) < 0 { return "" }
+    let bytes = buffer.slice(0, 66_000)
+    let length = u32_at(bytes, 0) & 0xffff
+    utf16_at(bytes, 16, length.to_u64())
+}

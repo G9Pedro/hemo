@@ -1,0 +1,84 @@
+/// A Windows job holding `hemo` and everything it starts. Windows ends every member when `hemo`
+/// exits for any reason, so no child can be left behind.
+namespace job
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Usage {
+    /// User plus kernel time in 100 ns units.
+    pub cpu: u64
+    pub processes: u64
+    pub peak_reserved: u64
+}
+
+pub fn enter() -> u64 needs { win.Kernel } fails { hemo.Error } {
+    let handle = win.Kernel.create_job(0, 0)
+    let limits: [u8; 144] = [0; 144]
+    limits[17] = 0x20 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if handle == 0 || win.Kernel.set_job(handle, 9, limits, 144) == 0 || win.Kernel.assign_job(handle, std.u64.MAX) == 0 {
+        fail hemo.Error { message: "Windows refused the job that keeps children from being left behind" }
+    }
+    handle
+}
+
+pub fn usage(handle: u64) -> Usage needs { win.Kernel } {
+    let counts: [u8; 48] = [0; 48]
+    let limits: [u8; 144] = [0; 144]
+    let _ = win.Kernel.query_job(handle, 1, mut counts, 48, 0)
+    let _ = win.Kernel.query_job(handle, 9, mut limits, 144, 0)
+    Usage {
+        cpu: win.u64_at(counts, 0) + win.u64_at(counts, 8)
+        processes: win.u32_at(counts, 36).to_u64()
+        peak_reserved: win.u64_at(limits, 136)
+    }
+}
+
+pub fn describe(u: Usage) -> str {
+    "${ps.hundredths(u.cpu, 10_000_000)} CPU s, ${ps.megabytes(u.peak_reserved)} MB peak reserved, ${u.processes} processes"
+}
+
+/// Puts `pid` in the job. Children join by themselves, except Microsoft Store programs (such as the
+/// Store's `pwsh`), which Windows starts outside it. Answers `false` when one is still outside.
+priv fn hold(handle: u64, pid: u32) -> bool needs { win.Kernel } {
+    let process = win.Kernel.open_process(0x1101, 0, pid)
+    if process == 0 { return true } // already finished
+    defer { let _ = win.Kernel.close_handle(process) }
+    let inside: [i32; 1] = [0]
+    let _ = win.Kernel.in_job(process, handle, mut inside)
+    inside[0] != 0 || win.Kernel.assign_job(handle, process) != 0
+}
+
+/// Runs `args`, passes its streams through, and answers its exit code.
+pub fn run(args: Vec<str>, stats: bool) -> u8 needs { win.Kernel, hemo.System, std.sys.Process } fails { hemo.Error } {
+    if args.is_empty() { fail hemo.Error { message: "usage: hemo run [--stats] COMMAND [ARGS...]" } }
+    let handle = enter()?
+    let program = std.sys.which(args[0], .AllowScripts) ?? args[0].clone()
+    let rest: Vec<str> = args.slice(1, args.len())
+    let cmd = std.sys.Command { program: program.clone(), args: rest.clone(), cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    if program.ends_with(".cmd") || program.ends_with(".bat") || program.ends_with(".CMD") || program.ends_with(".BAT") {
+        let line = "/d /s /c \"\"$program\""
+        for a in rest {
+            // cmd.exe has no safe way to quote these, so refuse rather than run something else.
+            if a.contains("\"") || a.contains("%") { fail hemo.Error { message: "a script can't be given an argument with \" or %: $a" } }
+            line.push(" \"$a\"")
+        }
+        line.push("\"")
+        cmd.program = std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe"
+        cmd.args = []
+        cmd.raw_win_args = .Some(line)
+    }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let exit = try {
+        let child = std.sys.spawn_io(cmd, options)?
+        if !hold(handle, child.pid()) {
+            std.sys.Stdio.eprintln("hemo: warning: Windows kept ${args[0]} out of the job, so it could leave processes behind")
+        }
+        child.wait()?
+    } catch {
+        e => fail hemo.Error { message: "couldn't run ${args[0]}: ${hemo.io_text(e)}" }
+    }
+    if stats { std.sys.Stdio.eprintln("hemo: ${describe(usage(handle))}") }
+    match exit {
+        .Code { code } => code
+        _ => 1
+    }
+}

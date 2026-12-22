@@ -1,0 +1,136 @@
+/// Process snapshots: reading them, comparing two, and finding what was left behind.
+namespace procs
+
+@derive(std.Eq, std.Show)
+pub struct Proc {
+    pub pid: u64
+    pub parent: u64
+    pub name: str
+    /// 100 ns units since 1601.
+    pub created: u64
+    /// User plus kernel time in 100 ns units.
+    pub cpu: u64
+    /// RAM only this process uses, the figure Task Manager shows. Shared pages are left out, or a
+    /// browser's would be counted once per process.
+    pub in_ram: u64
+    /// Memory promised to the process, whether or not it is in RAM right now.
+    pub reserved: u64
+}
+
+/// Reads the buffer `NtQuerySystemInformation(SystemProcessInformation)` fills. `base` is the
+/// address the buffer had, which the name pointers inside it are relative to.
+pub fn parse(b: [u8], base: u64) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    let at: u64 = 0
+    while at + 256 <= b.len() {
+        let bytes = (win.u32_at(b, at + 56) & 0xffff).to_u64()
+        let pointer = win.u64_at(b, at + 64)
+        let named = pointer >= base && pointer - base + bytes <= b.len() && bytes > 0
+        out.push(Proc {
+            pid: win.u64_at(b, at + 80)
+            parent: win.u64_at(b, at + 88)
+            name: if named { win.utf16_at(b, pointer - base, bytes) } else { "Idle" }
+            created: win.u64_at(b, at + 32)
+            cpu: win.u64_at(b, at + 40) + win.u64_at(b, at + 48)
+            in_ram: win.u64_at(b, at + 8)
+            reserved: win.u64_at(b, at + 200)
+        })
+        let next = win.u32_at(b, at).to_u64()
+        if next == 0 { break }
+        at += next
+    }
+    out
+}
+
+/// Lists every process. `buffer` is scratch space: pass the same one again and later calls reuse it.
+pub fn snapshot(mut buffer: buf<u8>) -> Vec<Proc> needs { win.Kernel } fails { hemo.Error } {
+    let size = std.num.max(buffer.len(), 1 << 20)
+    while size <= 1 << 26 {
+        if buffer.len() < size { buffer = std.buf.filled<u8>(size, 0) }
+        let used: [u32; 1] = [0]
+        let status = win.Kernel.system_info(5, mut buffer.slice_mut(0, size), size.to_u32(), mut used)
+        if status >= 0 {
+            let base = win.Kernel.address(mut buffer.slice_mut(0, size), 0, 0)
+            return parse(buffer.slice(0, size), base)
+        }
+        size *= 2
+    }
+    fail hemo.Error { message: "Windows refused the process list" }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Group {
+    pub name: str
+    pub count: u64
+    pub cpu: u64
+    pub in_ram: u64
+    pub reserved: u64
+}
+
+/// Adds up `after` by program name. CPU is what each process used since `before`; one that
+/// started in between counts from zero.
+pub fn group(before: Vec<Proc>, after: Vec<Proc>) -> Vec<Group> {
+    let earlier: Map<u64, u64> = Map.new()
+    for p in before { earlier.insert(p.pid, p.cpu) }
+    let index: Map<str, u64> = Map.new()
+    let out: Vec<Group> = []
+    for p in after {
+        if p.pid == 0 { continue }
+        let was = earlier.lookup(p.pid) ?? 0
+        let used = if p.cpu >= was { p.cpu - was } else { p.cpu }
+        let i = match index.lookup(p.name) {
+            .Some(i) => i
+            .None => {
+                index.insert(p.name.clone(), out.len())
+                out.push(Group { name: p.name.clone(), count: 0, cpu: 0, in_ram: 0, reserved: 0 })
+                out.len() - 1
+            }
+        }
+        out[i].count += 1
+        out[i].cpu += used
+        out[i].in_ram += p.in_ram
+        out[i].reserved += p.reserved
+    }
+    out
+}
+
+/// Programs that normally live inside a terminal, an editor or a build. When the process that
+/// started one is gone, nobody is waiting for it. Git Bash's own programs (`bash`, `sh`, `git`)
+/// are left out: they restart themselves on launch, so a live one also shows a parent that exited.
+const DEV_PROGRAMS: [str; 16] = [
+    "node.exe", "python.exe", "pythonw.exe", "bun.exe", "deno.exe", "powershell.exe", "pwsh.exe", "esbuild.exe",
+    "cargo.exe", "rustc.exe", "go.exe", "java.exe", "ffmpeg.exe", "uv.exe", "chrome-headless-shell.exe", "tsx.exe",
+]
+
+/// Leftover process trees' roots: development programs whose parent has exited. A parent id that
+/// now belongs to a process younger than the child was reused, so it counts as gone.
+pub fn leftovers(all: Vec<Proc>) -> Vec<Proc> {
+    let born: Map<u64, u64> = Map.new()
+    for p in all { born.insert(p.pid, p.created) }
+    let out: Vec<Proc> = []
+    for p in all {
+        let known = false
+        for name in DEV_PROGRAMS { if name == p.name { known = true } }
+        if !known { continue }
+        let orphan = match born.lookup(p.parent) {
+            .Some(t) => t > p.created
+            .None => true
+        }
+        if orphan { out.push(p.clone()) }
+    }
+    out
+}
+
+/// `root` and everything started below it, parents first.
+pub fn tree(all: Vec<Proc>, root: u64) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    for p in all { if p.pid == root { out.push(p.clone()) } }
+    let i: u64 = 0
+    while i < out.len() {
+        let pid = out[i].pid
+        let created = out[i].created
+        for p in all { if p.parent == pid && p.pid != pid && p.created >= created { out.push(p.clone()) } }
+        i += 1
+    }
+    out
+}

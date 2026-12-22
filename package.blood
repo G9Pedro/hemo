@@ -1,0 +1,23 @@
+/// `hemo`: small native replacements for heavy Node, Python and PowerShell tooling on Windows.
+Package {
+    name: "hemo"
+    src: "src"
+    entry: "hemo.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "NtQuerySystemInformation", "NtQueryInformationProcess", "OpenProcess", "TerminateProcess",
+            "CloseHandle", "GlobalMemoryStatusEx", "GetActiveProcessorCount", "CreateJobObjectW",
+            "SetInformationJobObject", "QueryInformationJobObject", "AssignProcessToJobObject",
+            "GetCurrentProcessId", "IsProcessInJob", "memmove",
+        ]
+    }
+}

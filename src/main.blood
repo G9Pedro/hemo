@@ -1,0 +1,122 @@
+namespace hemo
+
+pub bundle System = { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env }
+
+pub struct Error { pub message: str }
+
+const USAGE: str = """
+hemo ps [--seconds N] [--top N]   what is using the processor and memory
+hemo reap [PID...]                list leftover processes, or stop the ones named
+hemo run [--stats] COMMAND ...    run a command that can't leave processes behind
+hemo edit < EDITS                 swap exact blocks of text in files, all or nothing
+hemo shot [options]               screenshot the scenes in a captures.json
+  --url URL        default http://127.0.0.1:4330
+  --shots FILE     default scripts/captures.json
+  --out DIR        default .data/captures
+  --only A,B       only these shots
+  --profile DIR    default .data/capture-profile
+  --browser EXE    default CHROMIUM_PATH, then Playwright's newest, then Chrome
+  --timeout S      default 120
+  --render MODE    gpu (default) or cpu, which matches SwiftShader baselines but is far slower
+  --chrome-flags "A B"   more flags for the browser
+
+EDITS is any number of blocks. The old text must be in the file exactly once.
+A line of only <...> in the old text stands for any lines between.
+<<< path/to/file
+old text
+===
+new text
+>>>
+"""
+
+pub fn main() -> u8 needs { System, std.sys.Process } {
+    provide { win.Kernel, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        try {
+            command(std.os.args())?
+        } catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("hemo: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn command(args: Vec<str>) -> u8 needs { win.Kernel, System, cdp.Wire } fails { Error } {
+    let name = args.get_cloned(0) ?? "help"
+    let rest: Vec<str> = if args.is_empty() { [] } else { args.slice(1, args.len()) }
+    match name {
+        "ps" => {
+            let flags = Flags.parse(rest, ["seconds", "top"])?
+            ps.report(flags.number("seconds", 3)?, flags.number("top", 10)?)?
+            0
+        }
+        "reap" => {
+            if rest.is_empty() {
+                ps.list_leftovers()?
+            } else {
+                let pids: Vec<u64> = []
+                for r in rest { pids.push(number(r)?) }
+                ps.stop_leftovers(pids)?
+            }
+            0
+        }
+        "run" => {
+            let stats = (rest.get_cloned(0) ?? "") == "--stats"
+            job.run(if stats { rest.slice(1, rest.len()) } else { rest }, stats)?
+        }
+        "edit" => {
+            if !rest.is_empty() { fail Error { message: "edit reads its blocks from standard input" } }
+            edit.run(edit.from_input()?)?
+            0
+        }
+        "shot" => {
+            let flags = Flags.parse(rest, ["url", "shots", "out", "only", "profile", "browser", "timeout", "render", "chrome-flags"])?
+            shot.run(shot.Options.from_flags(flags)?)?
+        }
+        _ => {
+            print("$USAGE\n")?
+            if name == "help" || name == "--help" { 0 } else { 1 }
+        }
+    }
+}
+
+pub fn print(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) catch { e => fail Error { message: "couldn't write output: ${io_text(e)}" } }
+}
+
+pub fn io_text(e: std.sys.IoError) -> str {
+    let out = ""
+    e.show(mut out)
+    out
+}
+
+pub fn number(text: str) -> u64 fails { Error } {
+    std.num.parse_u64(text) catch { _ => fail Error { message: "`$text` is not a whole number" } }
+}
+
+/// `--name value` pairs.
+pub struct Flags { priv values: Map<str, str> }
+
+pub fn Flags.parse(args: Vec<str>, allowed: Vec<str>) -> Flags fails { Error } {
+    let values: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let name = if a.starts_with("--") { a[2..a.len()].clone() } else { "" }
+        if !allowed.contains(name) { fail Error { message: "unknown option `$a`" } }
+        let .Some(value) = args.get_cloned(i + 1) else { fail Error { message: "$a needs a value" } }
+        values.insert(name, value)
+        i += 2
+    }
+    Flags { values }
+}
+
+pub fn Flags.text(f: Flags, name: str, fallback: str) -> str { f.values.lookup(name) ?? fallback.clone() }
+
+pub fn Flags.number(f: Flags, name: str, fallback: u64) -> u64 fails { Error } {
+    match f.values.lookup(name) {
+        .Some(v) => hemo.number(v)?
+        .None => fallback
+    }
+}

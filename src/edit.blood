@@ -1,0 +1,179 @@
+/// `hemo edit`: swaps exact blocks of text in files. Every block must match once, or nothing is written.
+namespace edit
+
+pub struct Edit {
+    pub path: str
+    pub old: str
+    pub new: str
+}
+
+/// Stands alone on a line of the old text for any lines between the ones around it. The text after
+/// it must be whole lines, so that a `}` can't match one in the middle of a line.
+const GAP: str = "\n<...>\n"
+
+/// The length of a line made of `mark` repeated, or 0. An opening line may carry a path after it.
+priv fn run_of(line: str, mark: u8) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == mark { n += 1 }
+    n
+}
+
+/// Git Bash names drives `/c/`, which Windows doesn't understand.
+pub fn windows_path(path: str) -> str {
+    if path.len() > 3 && path.byte(0) == '/' && path.byte(2) == '/' { "${path[1..2]}:${path[2..path.len()]}" } else { path.clone() }
+}
+
+/// Reads `<<< PATH`, old text, `===`, new text, `>>>`. A block opened with more `<` needs as many
+/// `=` and `>`, so text holding the shorter marks can still be edited.
+pub fn parse(script: str) -> Vec<Edit> fails { hemo.Error } {
+    let out: Vec<Edit> = []
+    let path = ""
+    let width: u64 = 0
+    let in_new = false
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    let number: u64 = 0
+    for raw in script.split("\n") {
+        number += 1
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if width == 0 {
+            if line.trim().is_empty() { continue }
+            let n = run_of(line, '<')
+            path = windows_path(line[n..line.len()].trim())
+            if n < 3 || path.is_empty() { fail hemo.Error { message: "line $number: expected `<<< PATH`" } }
+            width = n
+        } else if !in_new && line.len() == width && run_of(line, '=') == width {
+            in_new = true
+        } else if in_new && line.len() == width && run_of(line, '>') == width {
+            if std.text.join(old, "\n").is_empty() { fail hemo.Error { message: "line $number: the old text for $path is empty" } }
+            out.push(Edit { path: path.clone(), old: std.text.join(old, "\n"), new: std.text.join(new, "\n") })
+            old.clear()
+            new.clear()
+            width = 0
+            in_new = false
+        } else if in_new {
+            new.push(line)
+        } else {
+            old.push(line)
+        }
+    }
+    if width != 0 { fail hemo.Error { message: "the block for $path has no ${if in_new { ">>>" } else { "===" }} line" } }
+    if out.is_empty() { fail hemo.Error { message: "no edits given" } }
+    out
+}
+
+priv fn line_at(body: str, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at { if body.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn places(body: str, part: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from <= body.len() {
+        let at = body.find_from(part, from) catch { std.NotFound {} => return out }
+        out.push(at)
+        from = at + part.len()
+    }
+    out
+}
+
+/// Why `part` isn't in `body`, naming the first line that is missing.
+priv fn missing(body: str, part: str) -> str {
+    for line in part.lines() {
+        if !body.contains(line) { return "no match; this line isn't in the file: $line" }
+    }
+    "no match; the lines are in the file, but not together"
+}
+
+/// Where `part` ends, at its first place after `from` that begins and ends with a line.
+priv fn whole_lines(body: str, part: str, from: u64, ending: str) -> Option<u64> {
+    let wanted = "$ending$part"
+    let at = from
+    while at <= body.len() {
+        at = body.find_from(wanted, at) catch { std.NotFound {} => return .None }
+        let end = at + wanted.len()
+        if end == body.len() || body[end..body.len()].starts_with(ending) { return .Some(end) }
+        at += ending.len()
+    }
+    .None
+}
+
+pub struct Done {
+    pub body: str
+    pub line: u64
+    pub removed: u64
+    pub added: u64
+}
+
+priv fn lines_in(text: str) -> u64 { if text.is_empty() { 0 } else { line_at(text, text.len()) - (if text.ends_with("\n") { 1 } else { 0 }) } }
+
+/// Applies one edit, keeping the file's own line endings.
+pub fn apply(body: str, e: Edit) -> Done fails { hemo.Error } {
+    let ending = if body.contains("\r\n") { "\r\n" } else { "\n" }
+    let head = e.old.clone()
+    let tail = ""
+    let gap = e.old.find(GAP) catch { std.NotFound {} => std.u64.MAX }
+    if gap != std.u64.MAX {
+        head = e.old[0..gap].clone()
+        tail = e.old[gap + GAP.len()..e.old.len()].clone().replace("\n", ending)
+        if head.is_empty() || tail.is_empty() { fail hemo.Error { message: "${e.path}: <...> needs text on both sides" } }
+    }
+    head = head.replace("\n", ending)
+    let found = places(body, head)
+    if found.is_empty() { fail hemo.Error { message: "${e.path}: ${missing(body, head)}" } }
+    if found.len() > 1 {
+        let at: Vec<str> = []
+        for f in found { if at.len() < 8 { at.push("${line_at(body, f)}") } }
+        fail hemo.Error { message: "${e.path}: ${found.len()} matches, at lines ${std.text.join(at, ", ")}" }
+    }
+    let start = found[0]
+    let end = start + head.len()
+    if !tail.is_empty() {
+        let .Some(after) = whole_lines(body, tail, end, ending) else {
+            fail hemo.Error { message: "${e.path}: no whole lines after <...> match the text below it" }
+        }
+        end = after
+    }
+    // Deleting whole lines takes their last line ending too, rather than leaving a blank line.
+    let whole = (start == 0 || body.byte(start - 1) == '\n') && body[end..body.len()].starts_with(ending)
+    if e.new.is_empty() && whole { end += ending.len() }
+    Done {
+        body: "${body[0..start]}${e.new.replace("\n", ending)}${body[end..body.len()]}"
+        line: line_at(body, start)
+        removed: lines_in(body[start..end])
+        added: lines_in(e.new)
+    }
+}
+
+priv struct File { path: str, body: str }
+
+/// Applies every edit in memory first, then writes the files.
+pub fn run(script: str) needs { std.sys.Stdio, std.sys.Fs } fails { hemo.Error } {
+    let files: Vec<File> = []
+    let report = ""
+    for e in parse(script)? {
+        let at: u64 = 0
+        while at < files.len() && files[at].path != e.path { at += 1 }
+        if at == files.len() {
+            let body = std.sys.Fs.read_text(e.path) catch {
+                std.sys.IoError { .. } => fail hemo.Error { message: "couldn't read ${e.path}" }
+                std.Malformed { .. } => fail hemo.Error { message: "${e.path} isn't UTF-8 text" }
+            }
+            files.push(File { path: e.path.clone(), body })
+        }
+        let done = apply(files[at].body, e)?
+        files[at].body = done.body.clone()
+        report.push("${e.path}:${done.line} -${done.removed} +${done.added}\n")
+    }
+    for f in files {
+        std.sys.write_text(f.path, f.body) catch { e => fail hemo.Error { message: "couldn't write ${f.path}: ${hemo.io_text(e)}" } }
+    }
+    hemo.print(report)?
+}
+
+pub fn from_input() -> str needs { std.sys.Stdio } fails { hemo.Error } {
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { e => fail hemo.Error { message: hemo.io_text(e) } }
+    input.to_str() catch { _ => fail hemo.Error { message: "the edits aren't UTF-8 text" } }
+}

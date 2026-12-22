@@ -1,0 +1,164 @@
+namespace tests
+
+priv fn proc(pid: u64, parent: u64, name: str, created: u64, cpu: u64) -> procs.Proc {
+    procs.Proc { pid, parent, name: name.clone(), created, cpu, in_ram: 10, reserved: 20 }
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, width: u64) {
+    for i in 0..width { b[at + i] = ((value >> (i * 8)) & 255).to_u8() }
+}
+
+test "reads the Windows process list" {
+    let b: Vec<u8> = []
+    for _ in 0..600 { b.push(0) }
+    let base: u64 = 0x7000
+    put(mut b, 0, 300, 4)
+    put(mut b, 300 + 40, 5, 8)
+    put(mut b, 300 + 48, 7, 8)
+    put(mut b, 300 + 32, 99, 8)
+    put(mut b, 300 + 56, 4, 2)
+    put(mut b, 300 + 64, base + 560, 8)
+    put(mut b, 300 + 80, 42, 8)
+    put(mut b, 300 + 88, 7, 8)
+    put(mut b, 300 + 8, 4096, 8)
+    put(mut b, 300 + 200, 8192, 8)
+    b[560] = 'h'
+    b[562] = 'i'
+    let got = procs.parse(b, base)
+    assert got.len() == 2
+    assert got[0].name == "Idle"
+    assert got[1] == procs.Proc { pid: 42, parent: 7, name: "hi", created: 99, cpu: 12, in_ram: 4096, reserved: 8192 }
+}
+
+test "reads UTF-16 beyond ASCII and survives a broken pair" {
+    assert win.utf16_at([0xe9, 0, 0xac, 0x20, 0x3d, 0xd8, 0x00, 0xde], 0, 8) == "é€😀"
+    assert win.utf16_at([0x3d, 0xd8, 0x41, 0], 0, 4) == "?A"
+}
+
+test "adds up processor time by program between two snapshots" {
+    let before: Vec<procs.Proc> = [proc(1, 0, "a", 1, 100), proc(2, 0, "a", 1, 50)]
+    let after: Vec<procs.Proc> = [proc(1, 0, "a", 1, 130), proc(2, 0, "a", 1, 50), proc(3, 0, "b", 9, 8)]
+    let got = procs.group(before, after)
+    assert got.len() == 2
+    assert got[0].count == 2 && got[0].cpu == 30 && got[0].reserved == 40
+    assert got[1].name == "b" && got[1].cpu == 8
+}
+
+test "a leftover is a development program whose parent is gone or was replaced" {
+    let all: Vec<procs.Proc> = [
+        proc(10, 1, "node.exe", 100, 0),
+        proc(11, 10, "node.exe", 101, 0),
+        proc(12, 13, "python.exe", 50, 0),
+        proc(13, 1, "other.exe", 60, 0),
+        proc(14, 1, "explorer.exe", 5, 0),
+        proc(15, 1, "bash.exe", 5, 0),
+    ]
+    let got = procs.leftovers(all)
+    assert got.len() == 2
+    assert got[0].pid == 10
+    assert got[1].pid == 12
+}
+
+test "a tree holds descendants but not a stranger that reused the parent id" {
+    let all: Vec<procs.Proc> = [proc(10, 1, "a", 100, 0), proc(11, 10, "b", 101, 0), proc(12, 11, "c", 102, 0), proc(13, 10, "old", 7, 0)]
+    let got = procs.tree(all, 10)
+    assert got.len() == 3
+    assert got[2].pid == 12
+}
+
+test "reads a captures list with its defaults" {
+    let got = shot.parse("[{\"name\":\"a-1\",\"query\":\"x=1\"},{\"name\":\"b\",\"query\":\"\",\"size\":[10,20],\"press\":[\"Go\"]}]")?
+    assert got[0] == shot.Shot { name: "a-1", query: "x=1", width: 1440, height: 900, press: [] }
+    assert got[1] == shot.Shot { name: "b", query: "", width: 10, height: 20, press: ["Go"] }
+}
+
+test "refuses bad captures lists" {
+    for text in ["[]", "{}", "[{\"name\":\"a b\",\"query\":\"\"}]", "[{\"name\":\"a\"}]", "[{\"name\":\"a\",\"query\":\"\",\"sise\":[1,2]}]", "[{\"name\":\"../a\",\"query\":\"\"}]", "[{\"name\":\"a\",\"query\":\"\",\"size\":[0,2]}]"] {
+        assert (try shot.parse(text)).is_err()
+    }
+}
+
+test "records what a page reports and finds the matching answer" {
+    let page = cdp.Page.new()
+    page.session = "S"
+    let events = [
+        "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"bad\"},{\"type\":\"number\",\"value\":3}]}}",
+        "{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":\"S\",\"params\":{\"type\":\"log\",\"args\":[]}}",
+        "{\"method\":\"Runtime.exceptionThrown\",\"sessionId\":\"S\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"TypeError: x is null\\n    at f\"}}}}",
+        "{\"method\":\"Network.requestWillBeSent\",\"sessionId\":\"S\",\"params\":{\"requestId\":\"1\",\"request\":{\"url\":\"data:,x\"}}}",
+        "{\"method\":\"Network.loadingFinished\",\"sessionId\":\"S\",\"params\":{\"requestId\":\"1\",\"encodedDataLength\":0}}",
+        "{\"method\":\"Network.responseReceived\",\"sessionId\":\"S\",\"params\":{\"requestId\":\"2\",\"response\":{\"encodedDataLength\":20}}}",
+        "{\"method\":\"Network.loadingFinished\",\"sessionId\":\"S\",\"params\":{\"requestId\":\"2\",\"encodedDataLength\":120}}",
+        "{\"method\":\"Network.loadingFinished\",\"sessionId\":\"other\",\"params\":{\"requestId\":\"3\",\"encodedDataLength\":9}}",
+        "{\"id\":4,\"result\":{}}",
+    ]
+    for e in events { assert cdp.receive(e, 5, mut page)? is .None }
+    assert page.problems == ["bad 3", "x is null"]
+    assert page.requests == 1 && page.bytes == 100
+    assert cdp.receive("{\"id\":5,\"result\":{\"a\":1}}", 5, mut page)? is .Some(cdp.Answer.Result("{\"a\":1}"))
+    assert !page.crashed
+    assert cdp.receive("{\"method\":\"Inspector.targetCrashed\",\"params\":{},\"sessionId\":\"${page.session}\"}", 5, mut page)? is .None
+    assert page.crashed
+    assert cdp.receive("{\"id\":6,\"error\":{\"message\":\"no\"}}", 6, mut page)? is .Some(cdp.Answer.Refused("no"))
+}
+
+test "writes the report the way the old script did" {
+    let e = shot.Entry { name: "a", ready_ms: 5, requests: 2, bytes: 9, phase: "\"ready\"", stats: "{\"n\":1}", problems: ["say \"hi\""] }
+    assert shot.report_json([e])? == "[\n  {\n    \"name\": \"a\",\n    \"readyMs\": 5,\n    \"requests\": 2,\n    \"bytes\": 9,\n    \"phase\": \"ready\",\n    \"stats\": {\n      \"n\": 1\n    },\n    \"problems\": [\n      \"say \\\"hi\\\"\"\n    ]\n  }\n]"
+}
+
+test "options need a value and a known name" {
+    assert (try hemo.Flags.parse(["--top"], ["top"])).is_err()
+    assert (try hemo.Flags.parse(["--tpo", "3"], ["top"])).is_err()
+    let f = hemo.Flags.parse(["--top", "3"], ["top"])?
+    assert f.number("top", 1)? == 3
+    assert f.number("missing", 7)? == 7
+}
+
+test "rounds to one decimal" {
+    assert ps.tenths(125, 10) == "12.5"
+    assert ps.tenths(199, 100) == "2.0"
+    assert ps.tenths(1, 0) == "0.0"
+}
+
+test "picks the newest Chromium by number, not by spelling" {
+    assert shot.newest_build(["chromium-999", "chromium-1260", "chromium_headless_shell-1300", "chromium-x", "ffmpeg-1013"]) == 1260
+    assert shot.newest_build([]) == 0
+}
+
+priv fn swap(body: str, old: str, new: str) -> str {
+    let e = edit.Edit { path: "f", old: old.clone(), new: new.clone() }
+    try { edit.apply(body, e)?.body } catch { hemo.Error { message } => "! $message" }
+}
+
+test "reads edit blocks, with longer marks around text that holds the short ones" {
+    let got = edit.parse("<<< a.txt\r\nold\r\n===\r\n>>>\r\n\n<<<< /c/b c.txt\n===\n>>>\n====\nx\n\ny\n>>>>\n")?
+    assert got.len() == 2
+    assert got[0].path == "a.txt" && got[0].old == "old" && got[0].new == ""
+    assert got[1].path == "c:/b c.txt" && got[1].old == "===\n>>>" && got[1].new == "x\n\ny"
+    for bad in ["", "hello", "<<< \na\n===\nb\n>>>", "<<< f\n===\nb\n>>>", "<<< f\na\n>>>", "<<< f\na\n===\nb"] {
+        let refused = try { edit.parse(bad)?; false } catch { hemo.Error { .. } => true }
+        assert refused
+    }
+}
+
+test "swaps one exact match and keeps the file's line endings" {
+    assert swap("one two three", "two", "2") == "one 2 three"
+    assert swap("a\r\nb\r\nc\r\n", "a\nb", "x\ny\nz") == "x\r\ny\r\nz\r\nc\r\n"
+    assert swap("a\nb\nc\n", "b", "") == "a\nc\n"
+    assert swap("a\nbb\n", "b\n", "") == "a\nb"
+    assert swap("é😀\n", "😀", "ü") == "éü\n"
+}
+
+test "a gap stands for the lines between" {
+    assert swap("f {\n 1\n 2\n}\ng {\n}\n", "f {\n<...>\n}", "f {}") == "f {}\ng {\n}\n"
+    assert swap("f {\r\n g { 1 }\r\n}\r\nh\r\n", "f {\n<...>\n}", "f") == "f\r\nh\r\n"
+    assert swap("f {\n if x {\n}else {\n}\n}", "f {\n<...>\n}", "f") == "f\n}"
+    assert swap("f { }\n 1 }\n", "f { }\n<...>\n}", "") == "! f: no whole lines after <...> match the text below it"
+}
+
+test "refuses a missing or repeated match and says where" {
+    assert swap("a\nb\na\n", "a", "x") == "! f: 2 matches, at lines 1, 3"
+    assert swap("a\nb\n", "a\nc", "x") == "! f: no match; this line isn't in the file: c"
+    assert swap("a\nb\nc\n", "a\nc", "x") == "! f: no match; the lines are in the file, but not together"
+}
