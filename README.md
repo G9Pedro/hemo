@@ -76,7 +76,8 @@ On a Ryzen 9 5900X with an RTX 3070, against the scripts each command replaced:
 | One text edit, start to finish | 89 ms | 33 ms |
 
 Most of the screenshot saving comes from drawing on the graphics card instead of the processor. Playwright can do
-that too, with the right browser flags.
+that too, with the right browser flags. Peak memory barely changes because it belongs to Chrome and the page: about
+340 MB for Chrome with an empty page, and the rest for the scene's own textures and shadow maps.
 
 ## Limits
 
@@ -93,7 +94,7 @@ The Windows program is cross-built on Linux. With `blood` 0.0.19, `clang` and `l
 tools/check.sh    # type check, tests, lint, then build/hemo.exe
 ```
 
-To work from Windows with a Linux machine over ssh, see `tools/remote.sh`.
+`tools/remote.sh` is an optional helper for editing on Windows and building on your own Linux machine over ssh.
 
 ## License
 
